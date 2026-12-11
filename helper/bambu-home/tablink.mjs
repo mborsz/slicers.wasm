@@ -340,7 +340,8 @@ export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, camer
     function searchFor(m) {
       const ip = typeof m.ip === "string" ? m.ip.trim() : "";
       if (ip && !/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(ip)) return send({ id: m.id, ev: "searched", ok: false, found: 0, error: "That is not an address like 192.168.1.50." });
-      if (!search) return send({ id: m.id, ev: "searched", ok: false, found: 0 });
+      if (ip && !isAllowedHost(ip)) return send({ id: m.id, ev: "searched", ok: false, found: 0, error: "Target IP is not in the helper allow-list." });
+      if (!search) return send({ id: m.id, ev: "searched", ok: false, found: 0, error: "Network search is disabled on this helper." });
       tab.discovering = true;
       say(ip ? `a browser asked for the printer at ${ip}` : "a browser asked to search the network for printers");
       search({ knock: true, ...(ip ? { hosts: [ip] } : {}) }).then((n) => send({ id: m.id, ev: "searched", ok: true, found: n, ip: ip || null }));

@@ -105,6 +105,11 @@ test("hardened startHelper blocks ?to= tunnel, foreign/default origins, proxied 
     assert.equal(res.ok, false);
     assert.match(res.error, /allow-list/i);
 
+    ws.send(JSON.stringify({ op: "search", id: 2, ip: "198.51.100.99" }));
+    const sRes = await next();
+    assert.equal(sRes.ok, false);
+    assert.match(sRes.error, /allow-list/i);
+
     ws.close();
     await assert.rejects(() => h.pool.take("TESTSERIAL", "198.51.100.99", "12345678"), { code: "NOT_ALLOWED" });
   } finally {

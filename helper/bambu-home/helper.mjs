@@ -43,7 +43,7 @@ import { pairing as pairingOf, secretIn } from "./pairing.mjs";
 import { autostart } from "./autostart.mjs";
 import { DRIVERS, addressOf, driverOf, lookAt, printFileFor, sweep } from "../drivers/index.mjs";
 import { reportOf } from "../drivers/bambu.mjs";
-import { configureAllowlist } from "./allowlist.mjs";
+import { allowedIPs, configureAllowlist, isAllowlistEnabled, isAllowedHost } from "./allowlist.mjs";
 
 export { reportOf };
 export const VERSION = "11";
@@ -115,8 +115,9 @@ export function startHelper(cfg, { fetch: get = fetch, discover = true, loop = t
   const page = (req) => helperPage(req, { pairing: pair, printers: printersFound, name: cfg.name, forget: () => { pair?.forget(); say("every paired browser forgotten, as asked"); } });
   // tabPort false: no tab link on this network (a tab's line can still come through the box relay, attachTab).
   const searchEnabled = cfg.search !== false;
+  const allowlistSearch = !searchEnabled && isAllowlistEnabled();
   const tab = startTabLink({ port: cfg.tabPort === false ? false : (cfg.tabPort ?? TAB_PORT), host: cfg.tabHost, pool, shelf, cameras, heard,
-    pairing: pair, name: cfg.name, version: VERSION, page, search: searchEnabled ? (o) => searchNow(o) : null, mqttPort: cfg.mqttPort, ftpPort: cfg.ftpPort, cameraInput: cfg.cameraInput ?? null, say,
+    pairing: pair, name: cfg.name, version: VERSION, page, search: (searchEnabled || allowlistSearch) ? (o) => searchNow(o) : null, mqttPort: cfg.mqttPort, ftpPort: cfg.ftpPort, cameraInput: cfg.cameraInput ?? null, say,
     printers: () => printersFound().filter((p) => p.kind !== "bambu"), allowTunnel: cfg.tunnel !== false,
     onPrinted: (p) => accounts.get(String(p.devId || "").toUpperCase())?.keep(p) });
   tab.port.then((p) => {
@@ -140,21 +141,34 @@ export function startHelper(cfg, { fetch: get = fetch, discover = true, loop = t
   // By itself: an SSDP search soon after start, then each minute while no printer is known, else every ten minutes.
   // A tab's "Search my network" or typed address (tablink op search), or the app's "Search again", knocks too:
   // {knock: true, hosts?}: then every other driver looks at those addresses as well (drivers/index.mjs sweep).
+  async function probeAllowed(hosts = null) {
+    if (!bambu) return 0;
+    const targets = Array.isArray(hosts) ? hosts.filter(isAllowedHost) : allowedIPs();
+    let count = 0;
+    for (const ip of targets) {
+      if (stopped) break;
+      const f = await bambu.probe(ip, cfg.mqttPort ?? 8883).catch(() => null);
+      if (f && !stopped) { onHeard({ serial: f.serial, ip: f.ip }); count++; }
+    }
+    return count;
+  }
   function searchNow(o = {}) {
-    if (!searchEnabled) return Promise.resolve(0);
+    if (!searchEnabled) {
+      return allowlistSearch ? probeAllowed(o.hosts ?? null) : Promise.resolve(0);
+    }
     const hosts = o.hosts ?? cfg.searchHosts ?? null;
     const asks = [bambu ? bambu.search(onHeard, { port: cfg.mqttPort ?? 8883, ssdpPort: cfg.ssdpPort ?? 2021, hosts, stopped: () => stopped, ...o }).catch(() => 0) : 0];
     if (o.knock) asks.push(sweep(onFound, { hosts: hosts ?? undefined, drivers, fetch: get, stopped: () => stopped }).catch(() => 0));
     return Promise.all(asks).then((n) => n.reduce((a, b) => a + b, 0));
   }
   // The helper's own computer, once at start: Klipper's Moonraker or a printer's own page on this very computer.
-  if (discover && cfg.search !== false) sweep(onFound, { hosts: ["127.0.0.1"], drivers, fetch: get, stopped: () => stopped }).catch(() => {});
+  if (discover && searchEnabled) sweep(onFound, { hosts: ["127.0.0.1"], drivers, fetch: get, stopped: () => stopped }).catch(() => {});
   let searchTimer = null;
   const search = () => {
     if (stopped) return;
     searchNow().then(() => { if (!stopped) { searchTimer = setTimeout(search, heard.size ? 600000 : 60000); searchTimer.unref?.(); } });
   };
-  if (discover && cfg.search !== false) { searchTimer = setTimeout(search, 1500); searchTimer.unref?.(); }
+  if (discover && (searchEnabled || allowlistSearch)) { searchTimer = setTimeout(search, 500); searchTimer.unref?.(); }
 
   if (loop && !accounts.size) say(`Boolean3d helper ${VERSION} running for your printers on this network (not linked to an account).`);
   const first = () => accounts.values().next().value ?? null;

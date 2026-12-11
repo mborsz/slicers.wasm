@@ -50,6 +50,12 @@ export function isAllowlistEnabled() {
   return enabled;
 }
 
+/** Literal/resolved IP targets currently in the allow-list (empty when allow-list is disabled). */
+export function allowedIPs() {
+  if (!enabled) return [];
+  return [...allowed].filter((t) => net.isIP(t) !== 0);
+}
+
 export function isAllowedHost(target) {
   if (!enabled) return true;
   const norm = normalize(target);
