@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import crypto from "node:crypto";
 import { startHelper } from "../bambu-home/helper.mjs";
 import { configureAllowlist, isAllowedHost, assertAllowedHost } from "../bambu-home/allowlist.mjs";
@@ -115,5 +118,79 @@ test("hardened startHelper blocks ?to= tunnel, foreign/default origins, proxied 
   } finally {
     h.stop();
     configureAllowlist(null, () => {});
+  }
+});
+
+test("self-hosted homeSync handles list, upload, commit, get, conflict, remove, and auth checks", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "b3d-homesync-test-"));
+  const syncKey = "test-sync-key-123456";
+  const h = startHelper({
+    tabHost: "127.0.0.1",
+    tabPort: 0,
+    origins: ["https://slicer.example.com"],
+    originsOnly: true,
+    allow: ["198.51.100.10"],
+    search: false,
+    tunnel: false,
+    cloud: false,
+    homeSync: { dir, key: syncKey },
+  }, { discover: false, loop: false, say: () => {} });
+
+  try {
+    const port = await h.tabPort;
+    const base = `http://127.0.0.1:${port}/home-sync`;
+    const post = (op, body, headers = {}) => fetch(`${base}/${op}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-slicer-key": syncKey, Origin: "https://slicer.example.com", ...headers },
+      body: JSON.stringify({ app: "bambu", ...body }),
+    });
+
+    // Rejects wrong key and bad origin
+    assert.equal((await post("list", {}, { "x-slicer-key": "wrong" })).status, 401);
+    assert.equal((await post("list", {}, { Origin: "https://evil.example" })).status, 403);
+
+    // Initial list returns seal key and empty files
+    const list1 = await (await post("list", {})).json();
+    assert.equal(list1.ok, true);
+    assert.equal(Buffer.from(list1.seal, "base64").length, 32);
+    assert.deepEqual(list1.files, []);
+
+    // Upload + commit a file
+    const payload = Buffer.from('{"app":{"language":"en_US"}}\n');
+    const sha = crypto.createHash("sha256").update(payload).digest("hex");
+    const up = await (await post("upload", { sha256: sha, bytes: payload.length })).json();
+    assert.equal(up.ok, true);
+    assert.ok(up.upload);
+
+    const putRes = await fetch(up.upload, { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: payload });
+    assert.equal(putRes.status, 200);
+
+    const commit1 = await (await post("commit", { path: ".BambuStudio/BambuStudio.conf", sha256: sha, bytes: payload.length, mtime: 1000, base: null })).json();
+    assert.equal(commit1.ok, true);
+
+    // Conflicting commit with stale base returns code=changed
+    const conflict = await (await post("commit", { path: ".BambuStudio/BambuStudio.conf", sha256: sha, bytes: payload.length, mtime: 2000, base: null })).json();
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.code, "changed");
+    assert.equal(conflict.file.sha256, sha);
+
+    // Get signed URL and fetch bytes back
+    const got = await (await post("get", { sha256s: [sha] })).json();
+    assert.equal(got.ok, true);
+    const bytes = Buffer.from(await (await fetch(got.urls[sha])).arrayBuffer());
+    assert.deepEqual(bytes, payload);
+
+    // Path traversal rejected
+    assert.equal((await post("commit", { path: "../escape", sha256: sha, bytes: payload.length, mtime: 1000, base: null })).status, 400);
+
+    // Remove file
+    const rem = await (await post("remove", { path: ".BambuStudio/BambuStudio.conf", base: sha })).json();
+    assert.equal(rem.ok, true);
+    const list2 = await (await post("list", {})).json();
+    assert.deepEqual(list2.files, []);
+  } finally {
+    h.stop();
+    configureAllowlist(null, () => {});
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

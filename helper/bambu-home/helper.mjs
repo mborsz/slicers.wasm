@@ -44,6 +44,7 @@ import { autostart } from "./autostart.mjs";
 import { DRIVERS, addressOf, driverOf, lookAt, printFileFor, sweep } from "../drivers/index.mjs";
 import { reportOf } from "../drivers/bambu.mjs";
 import { allowedIPs, configureAllowlist, isAllowlistEnabled, isAllowedHost } from "./allowlist.mjs";
+import { createHomeSync } from "./home-sync.mjs";
 
 export { reportOf };
 export const VERSION = "11";
@@ -114,11 +115,14 @@ export function startHelper(cfg, { fetch: get = fetch, discover = true, loop = t
   const pair = cfg.pairing === false ? null : pairingOf(cfg, { save, say, secret: cfg.downloadSecret ?? null });
   const page = (req) => helperPage(req, { pairing: pair, printers: printersFound, name: cfg.name, forget: () => { pair?.forget(); say("every paired browser forgotten, as asked"); } });
   // tabPort false: no tab link on this network (a tab's line can still come through the box relay, attachTab).
+  const homeSync = cfg.homeSync && cfg.homeSync.dir && cfg.homeSync.key
+    ? createHomeSync({ ...cfg.homeSync, allowsOrigin: (o) => !pair || pair.allowsOrigin(o), say })
+    : null;
   const searchEnabled = cfg.search !== false;
   const allowlistSearch = !searchEnabled && isAllowlistEnabled();
   const tab = startTabLink({ port: cfg.tabPort === false ? false : (cfg.tabPort ?? TAB_PORT), host: cfg.tabHost, pool, shelf, cameras, heard,
     pairing: pair, name: cfg.name, version: VERSION, page, search: (searchEnabled || allowlistSearch) ? (o) => searchNow(o) : null, mqttPort: cfg.mqttPort, ftpPort: cfg.ftpPort, cameraInput: cfg.cameraInput ?? null, say,
-    printers: () => printersFound().filter((p) => p.kind !== "bambu"), allowTunnel: cfg.tunnel !== false,
+    printers: () => printersFound().filter((p) => p.kind !== "bambu"), allowTunnel: cfg.tunnel !== false, httpHandler: homeSync ? homeSync.handle : null,
     onPrinted: (p) => accounts.get(String(p.devId || "").toUpperCase())?.keep(p) });
   tab.port.then((p) => {
     if (!p) return;

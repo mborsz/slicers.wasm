@@ -78,7 +78,7 @@ const safeName = (s) => String(s || "print").replace(/[\\/:*?"<>|\u0000-\u001f]/
  * from the account, OWNER when not given). Returns {port: Promise<number|null>, heardPrinter, attach(line, {may}), close()}.
  */
 export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, cameras, heard = new Map(), pairing = null, name = null, version = null,
-  mqttPort = 8883, ftpPort = 990, cameraInput = null, say = console.log, onPrinted = () => {}, page = null, search = null, printers = () => [], allowTunnel = true }) {
+  mqttPort = 8883, ftpPort = 990, cameraInput = null, say = console.log, onPrinted = () => {}, page = null, search = null, printers = () => [], allowTunnel = true, httpHandler = null }) {
   const tabs = new Set();
   // bySecret: the browser that downloaded it may still pair by itself (pairing.mjs 2b), so a page holding a secret sends it
   const whoAmI = () => ({ id: pairing?.helperId ?? null, name: name || os.hostname(), version, bySecret: !!pairing?.bySecret });
@@ -361,7 +361,8 @@ export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, camer
   if (port === false) return { port: Promise.resolve(null), heardPrinter, attach, close: () => { for (const t of tabs) t.end(); } };
   const loopback = (sock) => ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(sock.remoteAddress);
   // Its own page: the pairing code, only to a direct local browser on this computer (never through a reverse proxy).
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
+    if (httpHandler && await httpHandler(req, res)) return;
     const directLocal = loopback(req.socket) && !req.headers["x-forwarded-for"] && !req.headers["x-real-ip"];
     const own = page && directLocal ? page(req) : null;
     if (own) { res.writeHead(own.status || 200, { "Content-Type": own.type, "Cache-Control": "no-store" }); return res.end(own.body); }
