@@ -36,6 +36,17 @@ Printer addresses, serial numbers, access codes, passwords and API keys stay in 
 (`~/.boolean3d-bambu.json`, readable by its owner only). Your account gets each printer's state, progress,
 temperatures, and a camera picture only while you look.
 
+## Self-hosting hardening options
+
+All options below are optional (defaults keep standard behaviour) and go into the helper JSON file (`--file <path>`):
+
+- `"allow": ["192.0.2.10"]` — strict target allow-list (IPs or hostnames). When present, `detect`, `probe`, MQTT links, FTPS/print uploads, camera streams, and `?to=` tunnels refuse any host not in the list (an empty array `[]` blocks all targets).
+- `"tunnel": false` — disables the `?to=<host>:<port>` LAN TCP proxy (`403 Forbidden` on upgrade). Bambu Lab printers do not need it.
+- `"search": false` — disables UDP 2021 SSDP listening, SSDP broadcasts, `:8883` subnet knocks, and cross-brand TCP sweeps.
+- `"origins": ["https://slicer.example.com"]` with `"originsOnly": true` — restricts WebSocket origins to your self-hosted origin(s) and localhost, rejecting default third-party origins.
+- `"cloud": false` — disables outbound account syncing even if `server`/`key` fields exist in config.
+- `"tabHost": "127.0.0.1"` — binds the tab link and the ephemeral file shelf to loopback only (for reverse-proxy deployments; proxied HTTP requests carrying `X-Forwarded-For`/`X-Real-IP` cannot access the local pairing page).
+
 ## Files
 
 `FILES.txt` lists every file the helper runs from; the install copies exactly those. `bambu-home/` is the core (tab

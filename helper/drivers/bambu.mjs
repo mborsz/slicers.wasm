@@ -9,6 +9,7 @@
 import tls from "node:tls";
 import { activeSlot, hmsCode, listenForPrinters, nozzleOf, rtspsCamera, searchForPrinters, slotNumber, slotsOf } from "../bambu.mjs";
 import { controlRequests, sendPrint } from "../bambu-home/lan.mjs";
+import { isAllowedHost } from "../bambu-home/allowlist.mjs";
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -65,6 +66,7 @@ export default {
   search: (onFound, o = {}) => searchForPrinters(onFound, o),
   /** Who answers at host: a Bambu printer's certificate names its serial. */
   probe(host, port = 8883, { timeoutMs = 2500 } = {}) {
+    if (!isAllowedHost(host)) return Promise.resolve(null);
     return new Promise((resolve) => {
       const c = tls.connect({ host, port, rejectUnauthorized: false }, () => {
         const cn = c.getPeerCertificate()?.subject?.CN || "";

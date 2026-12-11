@@ -14,6 +14,7 @@
 
 import net from "node:net";
 import dns from "node:dns/promises";
+import { isAllowedHost } from "./allowlist.mjs";
 
 /** True for an address on a house network or this computer (IPv4 or IPv6). */
 export function onHouseNetwork(ip) {
@@ -47,7 +48,12 @@ const MOST_BACKLOG = 4 << 20;
  * `to` ("host:port"). Refused targets, names that do not resolve and failed connections end the line. `lookup`: for
  * tests. Returns a promise that settles once the connection is up or refused (true / false).
  */
-export async function tunnel(line, to, { say = () => {}, lookup = (h) => dns.lookup(h, { all: true }) } = {}) {
+export async function tunnel(line, to, { say = () => {}, lookup = (h) => dns.lookup(h, { all: true }), enabled = true } = {}) {
+  if (!enabled) {
+    say(`tunnel disabled: refused ${String(to ?? "")}`);
+    line.end();
+    return false;
+  }
   const early = [];
   let tcp = null, closed = false;
   line.onText = () => {};
@@ -58,9 +64,9 @@ export async function tunnel(line, to, { say = () => {}, lookup = (h) => dns.loo
   // one that answers is used, as a desktop program connecting to the printer does
   let ips = [];
   try { if (t) ips = net.isIP(t.host) ? [t.host] : [].concat(await lookup(t.host)).map((a) => a.address); } catch {}
-  const house = ips.filter(onHouseNetwork);
+  const house = ips.filter((a) => onHouseNetwork(a) && isAllowedHost(a));
   if (!t || !house.length) {
-    say(`tunnel refused ${to}${ips.length ? ` (${ips.join(", ")} is not on the house network)` : ""}`);
+    say(`tunnel refused ${to}${ips.length ? ` (${ips.join(", ")} is not allowed)` : ""}`);
     line.end();
     return false;
   }

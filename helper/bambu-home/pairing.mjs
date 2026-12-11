@@ -54,11 +54,12 @@ export const cleanCode = (v) => {
 export const showCode = (c) => `${c.slice(0, 3)}-${c.slice(3)}`;
 
 /** An origin header is one of ours: exact for the list, any port for this computer. `extra`: the helper file's. */
-export function originAllowed(origin, extra = []) {
+export function originAllowed(origin, extra = [], { originsOnly = false } = {}) {
   const o = String(origin || "").trim().replace(/\/+$/, "").toLowerCase();
   if (!o) return false;
   if (HERE.test(o)) return true;
-  return [...OUR_ORIGINS, ...extra].some((a) => String(a).trim().replace(/\/+$/, "").toLowerCase() === o);
+  const list = originsOnly ? extra : [...OUR_ORIGINS, ...extra];
+  return list.some((a) => String(a).trim().replace(/\/+$/, "").toLowerCase() === o);
 }
 
 /** A key pair for the helper, as kept in its file: {publicKey (spki, base64url), privateKey (pkcs8 PEM)}. */
@@ -150,8 +151,8 @@ export function pairing(state = {}, { save = () => {}, say = () => {}, secret = 
     /** The browser that downloaded it can still pair by itself (the download secret is live). */
     get bySecret() { return !!downloadSecret; },
     get showCode() { return showCode(code); },
-    origins: [...OUR_ORIGINS, ...extra],
-    allowsOrigin: (origin) => originAllowed(origin, extra),
+    origins: state.originsOnly ? [...extra] : [...OUR_ORIGINS, ...extra],
+    allowsOrigin: (origin) => originAllowed(origin, extra, { originsOnly: !!state.originsOnly }),
     pair, verify, forget, forgetOne, allow, mayOf,
     /** The paired browsers; `id` names one for forgetOne (a piece of its token's hash, never the token). */
     get paired() { return paired.map((p) => ({ id: p.hash.slice(0, 12), origin: p.origin, name: p.name, madeAt: p.madeAt })); },

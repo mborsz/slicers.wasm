@@ -43,6 +43,7 @@ import { pairing as pairingOf, secretIn } from "./pairing.mjs";
 import { autostart } from "./autostart.mjs";
 import { DRIVERS, addressOf, driverOf, lookAt, printFileFor, sweep } from "../drivers/index.mjs";
 import { reportOf } from "../drivers/bambu.mjs";
+import { configureAllowlist } from "./allowlist.mjs";
 
 export { reportOf };
 export const VERSION = "11";
@@ -63,8 +64,10 @@ const FRAME_FPS = 3;
  *   `key`: paired with an account (no key: the tab link alone); `tabPort` false: no tab link
  */
 export function startHelper(cfg, { fetch: get = fetch, discover = true, loop = true, say = console.log, save = () => {} } = {}) {
+  configureAllowlist(cfg.allow ?? null, say);
   const pool = linkPool({ mqttPort: cfg.mqttPort, say });
-  const shelf = fileShelf({ port: cfg.filePort ?? 0, host: cfg.fileHost || null, say });
+  const shelfBind = cfg.fileShelfHost || (["127.0.0.1", "::1", "localhost"].includes(cfg.tabHost) ? cfg.tabHost : "0.0.0.0");
+  const shelf = fileShelf({ port: cfg.filePort ?? 0, host: cfg.fileHost || null, bind: shelfBind, say });
   const cameras = cameraHub({ fps: cfg.fps ?? FRAME_FPS, input: cfg.cameraInput ?? null, say });
   const heard = new Map();      // serial -> {serial, ip, model, name}
   const hasFfmpeg = !!cfg.cameraInput || hasProgram("ffmpeg");
@@ -77,8 +80,9 @@ export function startHelper(cfg, { fetch: get = fetch, discover = true, loop = t
   const shared = { cfg, get, say, loop, pool, shelf, cameras, heard, hasFfmpeg, drivers: cfg.drivers ?? DRIVERS, stopped: () => stopped };
   /** The helper file's printers list with one printer's facts changed (an address heard, its model). */
   const patched = (serial, patch) => (Array.isArray(cfg.printers) ? cfg.printers : []).map((p) => (String(p.serial).toUpperCase() === serial ? Object.assign(p, patch) : p));
-  const top = cfg.key && cfg.server && complete(cfg) ? { ...cfg } : null;
-  for (const p of [...(top ? [top] : []), ...(Array.isArray(cfg.printers) ? cfg.printers : [])]) {
+  const cloudEnabled = cfg.cloud !== false;
+  const top = cloudEnabled && cfg.key && cfg.server && complete(cfg) ? { ...cfg } : null;
+  for (const p of [...(top ? [top] : []), ...(cloudEnabled && Array.isArray(cfg.printers) ? cfg.printers : [])]) {
     const id = accountId(p);
     if (!id || !p.key || !complete(p) || accounts.has(id)) continue;
     accounts.set(id, accountLink({ server: cfg.server, anon: cfg.anon, ...p, ...(p.serial ? { serial: id } : {}) }, shared,
@@ -110,9 +114,10 @@ export function startHelper(cfg, { fetch: get = fetch, discover = true, loop = t
   const pair = cfg.pairing === false ? null : pairingOf(cfg, { save, say, secret: cfg.downloadSecret ?? null });
   const page = (req) => helperPage(req, { pairing: pair, printers: printersFound, name: cfg.name, forget: () => { pair?.forget(); say("every paired browser forgotten, as asked"); } });
   // tabPort false: no tab link on this network (a tab's line can still come through the box relay, attachTab).
+  const searchEnabled = cfg.search !== false;
   const tab = startTabLink({ port: cfg.tabPort === false ? false : (cfg.tabPort ?? TAB_PORT), host: cfg.tabHost, pool, shelf, cameras, heard,
-    pairing: pair, name: cfg.name, version: VERSION, page, search: (o) => searchNow(o), mqttPort: cfg.mqttPort, ftpPort: cfg.ftpPort, cameraInput: cfg.cameraInput ?? null, say,
-    printers: () => printersFound().filter((p) => p.kind !== "bambu"),
+    pairing: pair, name: cfg.name, version: VERSION, page, search: searchEnabled ? (o) => searchNow(o) : null, mqttPort: cfg.mqttPort, ftpPort: cfg.ftpPort, cameraInput: cfg.cameraInput ?? null, say,
+    printers: () => printersFound().filter((p) => p.kind !== "bambu"), allowTunnel: cfg.tunnel !== false,
     onPrinted: (p) => accounts.get(String(p.devId || "").toUpperCase())?.keep(p) });
   tab.port.then((p) => {
     if (!p) return;
@@ -131,11 +136,12 @@ export function startHelper(cfg, { fetch: get = fetch, discover = true, loop = t
     accounts.get(f.serial)?.heard(f);
   };
   const bambu = drivers.find((d) => d.kind === "bambu" && d.ready);
-  const stopListen = discover && bambu ? bambu.listen(onHeard, { port: cfg.ssdpPort ?? 2021 }) : () => {};
+  const stopListen = discover && searchEnabled && bambu ? bambu.listen(onHeard, { port: cfg.ssdpPort ?? 2021 }) : () => {};
   // By itself: an SSDP search soon after start, then each minute while no printer is known, else every ten minutes.
   // A tab's "Search my network" or typed address (tablink op search), or the app's "Search again", knocks too:
   // {knock: true, hosts?}: then every other driver looks at those addresses as well (drivers/index.mjs sweep).
   function searchNow(o = {}) {
+    if (!searchEnabled) return Promise.resolve(0);
     const hosts = o.hosts ?? cfg.searchHosts ?? null;
     const asks = [bambu ? bambu.search(onHeard, { port: cfg.mqttPort ?? 8883, ssdpPort: cfg.ssdpPort ?? 2021, hosts, stopped: () => stopped, ...o }).catch(() => 0) : 0];
     if (o.knock) asks.push(sweep(onFound, { hosts: hosts ?? undefined, drivers, fetch: get, stopped: () => stopped }).catch(() => 0));

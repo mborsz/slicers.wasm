@@ -47,6 +47,7 @@ import { sendPrint } from "./lan.mjs";
 import { wsAccept } from "./ws.mjs";
 import { tunnel } from "./tunnel.mjs";
 import { PAIR_FIRST } from "./pairing.mjs";
+import { isAllowedHost } from "./allowlist.mjs";
 
 /** The JSON Bambu Studio's DeviceManager::on_machine_alive reads, from a printer's announcement. */
 export const ssdpInfo = (p) => ({
@@ -77,7 +78,7 @@ const safeName = (s) => String(s || "print").replace(/[\\/:*?"<>|\u0000-\u001f]/
  * from the account, OWNER when not given). Returns {port: Promise<number|null>, heardPrinter, attach(line, {may}), close()}.
  */
 export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, cameras, heard = new Map(), pairing = null, name = null, version = null,
-  mqttPort = 8883, ftpPort = 990, cameraInput = null, say = console.log, onPrinted = () => {}, page = null, search = null, printers = () => [] }) {
+  mqttPort = 8883, ftpPort = 990, cameraInput = null, say = console.log, onPrinted = () => {}, page = null, search = null, printers = () => [], allowTunnel = true }) {
   const tabs = new Set();
   // bySecret: the browser that downloaded it may still pair by itself (pairing.mjs 2b), so a page holding a secret sends it
   const whoAmI = () => ({ id: pairing?.helperId ?? null, name: name || os.hostname(), version, bySecret: !!pairing?.bySecret });
@@ -113,6 +114,10 @@ export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, camer
   /** Who is at an address: the printer's certificate names its serial; its announcements its model and name; with the
    *  access code (the program's Connect by IP has it) the printer itself says its model when no announcement did. */
   const detect = (ip, code = null) => new Promise((resolve) => {
+    if (!isAllowedHost(ip)) {
+      say(`detect refused ${String(ip ?? "")}: not in allow-list`);
+      return resolve({ ok: false, error: "Target IP is not in the helper allow-list." });
+    }
     const s = tls.connect({ host: ip, port: mqttPort, rejectUnauthorized: false }, async () => {
       const cn = s.getPeerCertificate()?.subject?.CN || "";
       s.destroy();
@@ -354,9 +359,10 @@ export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, camer
   const attach = (line, { may = null } = {}) => open(line, { paired: true, may });
   if (port === false) return { port: Promise.resolve(null), heardPrinter, attach, close: () => { for (const t of tabs) t.end(); } };
   const loopback = (sock) => ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(sock.remoteAddress);
-  // Its own page: the pairing code, only to a browser on this computer (a page on the network must not read the code).
+  // Its own page: the pairing code, only to a direct local browser on this computer (never through a reverse proxy).
   const server = http.createServer((req, res) => {
-    const own = page && loopback(req.socket) ? page(req) : null;
+    const directLocal = loopback(req.socket) && !req.headers["x-forwarded-for"] && !req.headers["x-real-ip"];
+    const own = page && directLocal ? page(req) : null;
     if (own) { res.writeHead(own.status || 200, { "Content-Type": own.type, "Cache-Control": "no-store" }); return res.end(own.body); }
     res.writeHead(200, { "Content-Type": "text/plain" }); res.end("Boolean3d printer helper\n");
   });
@@ -371,6 +377,11 @@ export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, camer
       return;
     }
     const to = u.searchParams.get("to");
+    if (to && !allowTunnel) {
+      say(`refused tunnel request ?to=${String(to).slice(0, 100)}: tunnel disabled`);
+      sock.end("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nTCP tunnel is disabled on this helper.\r\n");
+      return;
+    }
     // a token pairs the line it was made for: the same page origin (a browser names it); a program names none
     const who = pairing ? pairing.verify(u.searchParams.get("token")) : null;
     const paired = !pairing || (!!who && (!origin || !who.origin || who.origin === origin));
@@ -381,7 +392,7 @@ export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, camer
       return;
     }
     const line = wsAccept(req, sock, head);
-    if (line) (to ? tunnel(line, to, { say }) : open(line, { paired, origin, may: who ? { "*": pairing.mayOf(who) } : null, token }));
+    if (line) (to ? tunnel(line, to, { say, enabled: allowTunnel }) : open(line, { paired, origin, may: who ? { "*": pairing.mayOf(who) } : null, token }));
   });
   const ready = new Promise((r) => server.listen(port, host, () => r(server.address().port)));
   return { port: ready, heardPrinter, attach, close: () => { server.close(); for (const t of tabs) t.end(); } };

@@ -126,7 +126,7 @@ jobs:
 
           # Uncompressed tar: package.mjs already Brotli-11 compressed all compressible assets
           TARBALL="$RUNNER_TEMP/slicer-wasm-bambu-${VERSION}.tar"
-          tar -cf "$TARBALL" -C "$PKG" .
+          tar -cf "$TARBALL" --exclude='./.cache' --exclude='.cache' -C "$PKG" .
           (cd "$RUNNER_TEMP" && sha256sum "$(basename "$TARBALL")" > "$(basename "$TARBALL").sha256")
           ls -lh "$TARBALL" "$TARBALL.sha256"
 

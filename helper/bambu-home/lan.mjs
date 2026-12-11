@@ -8,6 +8,7 @@ import os from "node:os";
 import { randomBytes } from "node:crypto";
 import { inflateRawSync } from "node:zlib";
 import { cameraVideo, ftpsUpload, jpegPictures, mqttLink } from "../bambu.mjs";
+import { assertAllowedHost } from "./allowlist.mjs";
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -18,6 +19,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 export function linkPool({ mqttPort = 8883, say = () => {} } = {}) {
   const all = new Map();   // `${serial}|${code}` -> {link, ip, users, ready}
   async function take(serial, ip, code) {
+    assertAllowedHost(ip);
     const key = `${serial}|${code}`;
     let e = all.get(key);
     if (e && e.ip !== ip && !e.connecting) { e.link.close(); all.delete(key); e = null; }
@@ -67,7 +69,7 @@ export function addressTowards(ip, port = 8883) {
  * The shelf: files an H2 printer fetches from a web link on the house network. Only this run's token opens them;
  * each goes when taken back (or after a day).
  */
-export function fileShelf({ port = 0, host = null, say = () => {} } = {}) {
+export function fileShelf({ port = 0, host = null, bind = "0.0.0.0", say = () => {} } = {}) {
   const token = randomBytes(12).toString("hex");
   const files = new Map();   // name -> {bytes, at}
   const web = http.createServer((req, res) => {
@@ -79,7 +81,7 @@ export function fileShelf({ port = 0, host = null, say = () => {} } = {}) {
     res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": f.bytes.length });
     res.end(req.method === "HEAD" ? undefined : f.bytes);
   });
-  const ready = new Promise((r) => web.listen(port, "0.0.0.0", () => r(web.address().port)));
+  const ready = new Promise((r) => web.listen(port, bind, () => r(web.address().port)));
   return {
     async put(name, bytes, towards) {
       const now = Date.now();
@@ -109,6 +111,7 @@ export const fetchesByLink = (model) => /^O1/.test(String(model || ""));
  */
 export async function sendPrint({ link, ip, code, model, shelf, ftpPort = 990, name, bytes, task = null, plate = 1, amsMapping = [],
   amsMapping2 = null, options = {}, upload = false, waitMs = 60000, stage = () => {} }) {
+  assertAllowedHost(ip);
   stage("upload", 0);
   let url;
   if (fetchesByLink(model) && !upload) {
@@ -179,6 +182,7 @@ export function cameraHub({ fps = 2, input = null, say = () => {}, video = camer
     } else if (!want && r.jpeg) { const j = r.jpeg; r.jpeg = null; j.stop(); }
   }
   function watch({ serial, ip, code }, onFrame, onEnd = () => {}, kind = "jpeg") {
+    assertAllowedHost(ip);
     let r = running.get(serial);
     const w = { onFrame, onEnd, kind };
     if (!r) {
