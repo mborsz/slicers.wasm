@@ -78,7 +78,7 @@ const safeName = (s) => String(s || "print").replace(/[\\/:*?"<>|\u0000-\u001f]/
  * from the account, OWNER when not given). Returns {port: Promise<number|null>, heardPrinter, attach(line, {may}), close()}.
  */
 export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, cameras, heard = new Map(), pairing = null, name = null, version = null,
-  mqttPort = 8883, ftpPort = 990, cameraInput = null, say = console.log, onPrinted = () => {}, page = null, search = null, printers = () => [], allowTunnel = true, httpHandler = null }) {
+  mqttPort = 8883, ftpPort = 990, cameraInput = null, say = console.log, onPrinted = () => {}, page = null, search = null, printers = () => [], allowTunnel = true, autoPair = false, httpHandler = null }) {
   const tabs = new Set();
   // bySecret: the browser that downloaded it may still pair by itself (pairing.mjs 2b), so a page holding a secret sends it
   const whoAmI = () => ({ id: pairing?.helperId ?? null, name: name || os.hostname(), version, bySecret: !!pairing?.bySecret });
@@ -386,7 +386,7 @@ export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, camer
     }
     // a token pairs the line it was made for: the same page origin (a browser names it); a program names none
     const who = pairing ? pairing.verify(u.searchParams.get("token")) : null;
-    const paired = !pairing || (!!who && (!origin || !who.origin || who.origin === origin));
+    const paired = !pairing || autoPair || (!!who && (!origin || !who.origin || who.origin === origin));
     const token = who ? u.searchParams.get("token") : null;
     if (to && !paired) {
       say(`refused a line to ${to}: not paired`);
@@ -394,7 +394,8 @@ export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, camer
       return;
     }
     const line = wsAccept(req, sock, head);
-    if (line) (to ? tunnel(line, to, { say, enabled: allowTunnel }) : open(line, { paired, origin, may: who ? { "*": pairing.mayOf(who) } : null, token }));
+    const may = autoPair ? { "*": OWNER } : (who ? { "*": pairing.mayOf(who) } : null);
+    if (line) (to ? tunnel(line, to, { say, enabled: allowTunnel }) : open(line, { paired, origin, may, token }));
   });
   const ready = new Promise((r) => server.listen(port, host, () => r(server.address().port)));
   return { port: ready, heardPrinter, attach, close: () => { server.close(); for (const t of tabs) t.end(); } };

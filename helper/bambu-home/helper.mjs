@@ -122,7 +122,7 @@ export function startHelper(cfg, { fetch: get = fetch, discover = true, loop = t
   const allowlistSearch = !searchEnabled && isAllowlistEnabled();
   const tab = startTabLink({ port: cfg.tabPort === false ? false : (cfg.tabPort ?? TAB_PORT), host: cfg.tabHost, pool, shelf, cameras, heard,
     pairing: pair, name: cfg.name, version: VERSION, page, search: (searchEnabled || allowlistSearch) ? (o) => searchNow(o) : null, mqttPort: cfg.mqttPort, ftpPort: cfg.ftpPort, cameraInput: cfg.cameraInput ?? null, say,
-    printers: () => printersFound().filter((p) => p.kind !== "bambu"), allowTunnel: cfg.tunnel !== false, httpHandler: homeSync ? homeSync.handle : null,
+    printers: () => printersFound().filter((p) => p.kind !== "bambu"), allowTunnel: cfg.tunnel !== false, autoPair: cfg.autoPair === true, httpHandler: homeSync ? homeSync.handle : null,
     onPrinted: (p) => accounts.get(String(p.devId || "").toUpperCase())?.keep(p) });
   tab.port.then((p) => {
     if (!p) return;

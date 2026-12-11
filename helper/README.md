@@ -44,6 +44,7 @@ All options below are optional (defaults keep standard behaviour) and go into th
 - `"tunnel": false` — disables the `?to=<host>:<port>` LAN TCP proxy (`403 Forbidden` on upgrade). Bambu Lab printers do not need it.
 - `"search": false` — disables UDP 2021 SSDP listening, SSDP broadcasts, `:8883` subnet knocks, and cross-brand TCP sweeps.
 - `"origins": ["https://slicer.example.com"]` with `"originsOnly": true` — restricts WebSocket origins to your self-hosted origin(s) and localhost, rejecting default third-party origins.
+- `"autoPair": true` — skips the per-browser pairing code and grants full watch/print/control permissions automatically while still enforcing `origins`/`originsOnly`, `allow`, and `tunnel` (intended only when the helper is bound to loopback behind an authenticated reverse proxy / SSO).
 - `"cloud": false` — disables outbound account syncing even if `server`/`key` fields exist in config.
 - `"tabHost": "127.0.0.1"` — binds the tab link and the ephemeral file shelf to loopback only (for reverse-proxy deployments; proxied HTTP requests carrying `X-Forwarded-For`/`X-Real-IP` cannot access the local pairing page).
 - `"homeSync": { "dir": "/path/to/store", "key": "<secret>", "publicUrl": "https://slicer.example.com/home-sync" }` — optional self-hosted backend for `home-folder-sync.js` (syncs `/home/web_user` settings, presets, and printer config across browsers with AES-256-GCM sealing and 3-way merge; served under `/home-sync/`).

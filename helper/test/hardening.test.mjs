@@ -194,3 +194,50 @@ test("self-hosted homeSync handles list, upload, commit, get, conflict, remove, 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("autoPair skips browser pairing code while still enforcing originsOnly, tunnel=false, and allowlist", async () => {
+  const h = startHelper({
+    tabHost: "127.0.0.1",
+    tabPort: 0,
+    origins: ["https://slicer.example.com"],
+    originsOnly: true,
+    allow: ["198.51.100.10"],
+    search: false,
+    tunnel: false,
+    cloud: false,
+    autoPair: true,
+  }, { discover: false, loop: false, say: () => {} });
+
+  try {
+    const port = await h.tabPort;
+    assert.equal((await rawUpgrade(port, "/", "https://evil.example")).status, 403);
+    assert.equal((await rawUpgrade(port, "/", "https://slicers.boolean3d.com")).status, 403);
+    assert.equal((await rawUpgrade(port, "/?to=127.0.0.1:80", "https://slicer.example.com")).status, 403);
+    assert.equal((await rawUpgrade(port, "/", "https://slicer.example.com")).upgraded, true);
+
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
+    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+    const inbox = [];
+    let waiter = null;
+    ws.onmessage = (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (waiter) { const fn = waiter; waiter = null; fn(m); } else inbox.push(m);
+    };
+    const next = () => inbox.length ? Promise.resolve(inbox.shift()) : new Promise((r) => waiter = r);
+
+    ws.send(JSON.stringify({ op: "hello", camera_acks: true }));
+    const hello = await next();
+    assert.equal(hello.ev, "helper");
+    assert.equal(hello.paired, true);
+
+    // Non-allowed IP still refused even though auto-paired
+    ws.send(JSON.stringify({ op: "detect", id: 1, ip: "198.51.100.99" }));
+    const det = await next();
+    assert.equal(det.ok, false);
+    assert.match(det.error, /allow-list/i);
+    ws.close();
+  } finally {
+    h.stop();
+    configureAllowlist(null, () => {});
+  }
+});
