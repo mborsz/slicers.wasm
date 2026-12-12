@@ -263,7 +263,7 @@ async function main() {
   if (pageHtml.split('</head>').length !== 2) throw new Error(PROGRAM + '.html: no single "</head>"');
   // The backdrop is asked for with the page's first bytes, ahead of the program's script and data, so it paints at once.
   const PRELOAD = page.backdrop ? '<link rel=preload as=image href=backdrop.webp fetchpriority=high>' : '';
-  fs.writeFileSync(pageFile, pageHtml.replace('</head>', ICON + '<link rel=manifest href=../app.webmanifest>' + PRELOAD + '</head>'));
+  fs.writeFileSync(pageFile, pageHtml.replace('</head>', ICON + '<link rel=manifest href=../app.webmanifest crossorigin=use-credentials>' + PRELOAD + '</head>'));
   for (const f of files) {
     if (f.stored !== undefined) continue;
     const to = f.to;

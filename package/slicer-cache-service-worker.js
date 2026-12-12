@@ -16,6 +16,16 @@
   var PAGES = 'b3d-slicer-pages-' + parts[0];
   var PAGE = /\/(index\.html)?$/, NEVER = /\/wxwebview-sw\.js$|\/(relay|fetch)$/;
   var net = self.fetch.bind(self);
+  function netSameOrigin(r) {
+    // Behind SSO proxies (e.g. Cloudflare Access), credential-less same-origin fetches like <link rel="manifest">
+    // hit a cross-origin login redirect and reject. Upgrade credentials to same-origin for our own origin.
+    if (r instanceof Request && r.credentials === 'omit') {
+      try {
+        if (new URL(r.url).origin === app.origin) return net(new Request(r, { credentials: 'same-origin' }));
+      } catch (e) {}
+    }
+    return net(r);
+  }
   function mine(r) {
     // x-b3d-install: the install's own download (install-and-lazy-load.js), which must reach the network, never the copy it replaces
     if (r.method !== 'GET' || r.headers.has('range') || r.headers.has('x-b3d-install')) return null;
@@ -110,7 +120,7 @@
   }
   function answer(r, url) {
     if (PAGE.test(url.pathname)) {
-      return net(r).then(function (res) {
+      return netSameOrigin(r).then(function (res) {
         learn(res);
         if (res.status === 200) {
           var copy = res.clone(), copy2 = res.clone();
@@ -122,7 +132,7 @@
         return lastPage(url.href).then(function (hit) { if (hit) return hit; throw e; });
       });
     }
-    return fromInstall(url).then(function (hit) { return hit || net(r).then(function (res) { learn(res); return res; }); });
+    return fromInstall(url).then(function (hit) { return hit || netSameOrigin(r).then(function (res) { learn(res); return res; }); });
   }
   self.fetch = function (input, init) {
     var r = input instanceof Request && !init ? input : new Request(input, init);
