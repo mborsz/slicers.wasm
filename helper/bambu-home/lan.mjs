@@ -119,7 +119,8 @@ export async function sendPrint({ link, ip, code, model, shelf, ftpPort = 990, n
     url = await shelf.put(name, bytes, ip);
   } else {
     const there = await ftpsUpload({ host: ip, port: ftpPort, code, name, bytes, timeout: 300000 });
-    if (there !== bytes.length) throw new Error(`The printer kept ${there} of ${bytes.length} bytes.`);
+    // Virtual/queue printers accept STOR (226) and do not retain files for FTP SIZE queries (there === -1).
+    if (there >= 0 && there !== bytes.length) throw new Error(`The printer kept ${there} of ${bytes.length} bytes.`);
     url = fetchesByLink(model) ? `ftp:///${name}` : `file:///sdcard/${name}`;
   }
   stage("upload", 100);
@@ -129,9 +130,10 @@ export async function sendPrint({ link, ip, code, model, shelf, ftpPort = 990, n
   task ||= name.replace(/\.gcode\.3mf$/, "");
   const ams = Array.isArray(amsMapping) && amsMapping.length ? amsMapping : [0];
   const o = options;
+  const seq = String(Date.now() % 1e8);
   const cmd = {
     print: {
-      sequence_id: String(Date.now() % 1e8), command: "project_file", param: `Metadata/plate_${Math.max(1, +plate || 1)}.gcode`, url,
+      sequence_id: seq, command: "project_file", param: `Metadata/plate_${Math.max(1, +plate || 1)}.gcode`, url,
       subtask_name: task, project_id: "0", profile_id: "0", task_id: "0", subtask_id: "0",
       bed_type: o.bed_type || "auto", timelapse: !!o.timelapse, bed_leveling: o.bed_leveling !== false, flow_cali: !!o.flow_cali,
       vibration_cali: !!o.vibration_cali, layer_inspect: !!o.layer_inspect,
@@ -142,12 +144,15 @@ export async function sendPrint({ link, ip, code, model, shelf, ftpPort = 990, n
   const was = link.report.print ?? {};
   const before = { state: was.gcode_state, error: Number(was.print_error) || 0 };
   link.request(cmd);
-  // The printer takes it when it says it prepares or prints this task; a refusal says FAILED.
+  // The printer takes it when it says it prepares or prints this task (or acks our project_file seq); a refusal says FAILED.
   const end = Date.now() + waitMs;
   for (;;) {
     await wait(500);
     const p = link.report.print ?? {};
-    if (p.subtask_name === task && ["PREPARE", "RUNNING", "SLICING", "PAUSE"].includes(p.gcode_state)) return { url, task };
+    const active = ["PREPARE", "RUNNING", "SLICING", "PAUSE"].includes(p.gcode_state);
+    const sameTask = p.subtask_name === task || p.subtask_name === `${task}.gcode` || p.gcode_file === name;
+    const seqAck = p.command === "project_file" && String(p.sequence_id) === seq && String(p.result || "").toUpperCase() === "SUCCESS";
+    if ((active && sameTask) || seqAck) return { url, task };
     // A refusal: FAILED with an error that is new (the last print may have ended FAILED too, with its own error).
     const err = Number(p.print_error) || 0;
     if (p.gcode_state === "FAILED" && err && (before.state !== "FAILED" || err !== before.error || p.subtask_name === task)) {
