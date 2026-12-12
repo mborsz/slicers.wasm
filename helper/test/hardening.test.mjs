@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import { startHelper } from "../bambu-home/helper.mjs";
 import { configureAllowlist, isAllowedHost, assertAllowedHost } from "../bambu-home/allowlist.mjs";
 import { originAllowed } from "../bambu-home/pairing.mjs";
+import { chamberCamera, chamberCameraStream } from "../bambu.mjs";
 
 function rawUpgrade(port, reqPath, origin) {
   return new Promise((resolve, reject) => {
@@ -239,5 +240,63 @@ test("autoPair skips browser pairing code while still enforcing originsOnly, tun
   } finally {
     h.stop();
     configureAllowlist(null, () => {});
+  }
+});
+
+test("chamberCamera matches P1/A1 models and chamberCameraStream decodes TLS port-6000 JPEG frames", async () => {
+  const tls = await import("node:tls");
+  const { execFileSync } = await import("node:child_process");
+
+  assert.equal(chamberCamera("C12"), true);
+  assert.equal(chamberCamera("C11"), true);
+  assert.equal(chamberCamera("N1"), true);
+  assert.equal(chamberCamera("N2S"), true);
+  assert.equal(chamberCamera("BL-P001"), false);
+  assert.equal(chamberCamera("O1S"), false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "b3d-cam-test-"));
+  const keyPath = path.join(dir, "key.pem");
+  const certPath = path.join(dir, "cert.pem");
+  execFileSync("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+    "-keyout", keyPath, "-out", certPath, "-days", "1", "-subj", "/CN=localhost",
+  ], { stdio: "ignore" });
+
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  let receivedAuth = null;
+  const srv = tls.createServer({ key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) }, (sock) => {
+    let acc = Buffer.alloc(0);
+    sock.on("data", (d) => {
+      acc = Buffer.concat([acc, d]);
+      if (!receivedAuth && acc.length >= 80) {
+        receivedAuth = acc.subarray(0, 80);
+        const hdr = Buffer.alloc(16);
+        hdr.writeUInt32LE(fakeJpeg.length, 0);
+        // Send in two chunks to exercise stream reassembly
+        sock.write(Buffer.concat([hdr, fakeJpeg.subarray(0, 5)]));
+        setTimeout(() => sock.write(fakeJpeg.subarray(5)), 10);
+      }
+    });
+  });
+
+  try {
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const { port } = srv.address();
+    const gotFrame = await new Promise((resolve, reject) => {
+      const stop = chamberCameraStream({
+        host: "127.0.0.1", port, code: "12345678", stallMs: 3000,
+        onFrame: (jpeg) => { stop(); resolve(jpeg); },
+        onEnd: (why) => { if (why) reject(new Error(why)); },
+      });
+    });
+
+    assert.equal(receivedAuth.readUInt32LE(0), 0x40);
+    assert.equal(receivedAuth.readUInt32LE(4), 0x3000);
+    assert.equal(receivedAuth.subarray(16, 20).toString("utf8"), "bblp");
+    assert.equal(receivedAuth.subarray(48, 56).toString("utf8"), "12345678");
+    assert.deepEqual(gotFrame, fakeJpeg);
+  } finally {
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

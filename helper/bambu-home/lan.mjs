@@ -7,7 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import { randomBytes } from "node:crypto";
 import { inflateRawSync } from "node:zlib";
-import { cameraVideo, ftpsUpload, jpegPictures, mqttLink } from "../bambu.mjs";
+import { cameraVideo, chamberCamera, chamberCameraStream, ftpsUpload, jpegPictures, mqttLink } from "../bambu.mjs";
 import { assertAllowedHost } from "./allowlist.mjs";
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -170,13 +170,14 @@ export async function sendPrint({ link, ip, code, model, shelf, ftpPort = 990, n
  * (a Buffer each), decoded here only while one watches. Each hears, once, why it ended.
  * `input`: ffmpeg's input arguments instead of the printer's stream (a test picture).
  */
-export function cameraHub({ fps = 2, input = null, say = () => {}, video = cameraVideo, stills = jpegPictures } = {}) {
-  const running = new Map();   // serial -> {watchers: Set, stop, jpeg}
+export function cameraHub({ fps = 2, input = null, say = () => {}, video = cameraVideo, stills = jpegPictures, chamber = chamberCameraStream } = {}) {
+  const running = new Map();   // serial -> {watchers: Set, stop, jpeg, isChamber}
   function endAll(r, why, kind = null) {
     for (const x of [...r.watchers]) if (!kind || x.kind === kind) { r.watchers.delete(x); x.onEnd(why); }
   }
-  // The JPEG maker runs while a jpeg watcher does.
+  // The JPEG maker runs while a jpeg watcher does (not needed for chamber cameras, which already send raw JPEGs).
   function stillsFor(r) {
+    if (r.isChamber) return;
     const want = [...r.watchers].some((x) => x.kind === "jpeg");
     if (want && !r.jpeg) {
       const j = r.jpeg = { push: () => {}, stop: () => {} };
@@ -186,22 +187,32 @@ export function cameraHub({ fps = 2, input = null, say = () => {}, video = camer
       }).then((s) => { j.push = s.push; j.stop = s.stop; if (r.jpeg !== j) s.stop(); });
     } else if (!want && r.jpeg) { const j = r.jpeg; r.jpeg = null; j.stop(); }
   }
-  function watch({ serial, ip, code }, onFrame, onEnd = () => {}, kind = "jpeg") {
+  function watch({ serial, ip, code, model = "" }, onFrame, onEnd = () => {}, kind = "jpeg") {
     assertAllowedHost(ip);
     let r = running.get(serial);
     const w = { onFrame, onEnd, kind };
     if (!r) {
-      r = { watchers: new Set(), stop: () => {}, jpeg: null };
+      const isChamber = !input && chamberCamera(model);
+      r = { watchers: new Set(), stop: () => {}, jpeg: null, isChamber };
       const me = r;
       running.set(serial, r);
-      video({ host: ip, code, input,
-        onFrame: (p) => { me.jpeg?.push(p); for (const x of me.watchers) if (x.kind === "video") x.onFrame(p); },
-        onEnd: (why) => {
-          if (running.get(serial) === me) running.delete(serial);
-          if (why) say(`camera: ${why}`);
-          if (me.jpeg) { const j = me.jpeg; me.jpeg = null; j.stop(); }
-          endAll(me, why);
-        } }).then((stop) => { me.stop = stop; if (!me.watchers.size) stop(); });
+      const onEndStream = (why) => {
+        if (running.get(serial) === me) running.delete(serial);
+        if (why) say(`camera: ${why}`);
+        if (me.jpeg) { const j = me.jpeg; me.jpeg = null; j.stop(); }
+        endAll(me, why);
+      };
+      if (isChamber) {
+        me.stop = chamber({
+          host: ip, code,
+          onFrame: (jpeg) => { for (const x of me.watchers) x.onFrame(jpeg); },
+          onEnd: onEndStream,
+        });
+      } else {
+        video({ host: ip, code, input,
+          onFrame: (p) => { me.jpeg?.push(p); for (const x of me.watchers) if (x.kind === "video") x.onFrame(p); },
+          onEnd: onEndStream }).then((stop) => { me.stop = stop; if (!me.watchers.size) stop(); });
+      }
     }
     r.watchers.add(w);
     stillsFor(r);

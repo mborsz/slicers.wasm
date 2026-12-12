@@ -42,7 +42,7 @@
 import http from "node:http";
 import os from "node:os";
 import tls from "node:tls";
-import { modelCodeOf, rtspsCamera } from "../bambu.mjs";
+import { chamberCamera, modelCodeOf, rtspsCamera } from "../bambu.mjs";
 import { sendPrint } from "./lan.mjs";
 import { wsAccept } from "./ws.mjs";
 import { tunnel } from "./tunnel.mjs";
@@ -225,7 +225,8 @@ export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, camer
       const model = heard.get(m.dev_id)?.model || "";
       const fail = (error) => send({ ev: "camera", dev_id: m.dev_id, ok: false, error });
       if (!l) return fail("Connect to the printer first.");
-      if (!cameraInput && !rtspsCamera(model)) return fail("This printer has no live camera on the network (P1 and A1 printers send stills only).");
+      const isChamber = !cameraInput && chamberCamera(model);
+      if (!cameraInput && !rtspsCamera(model) && !isChamber) return fail("This printer has no live camera on the network.");
       const head = Buffer.from(`${m.dev_id}\n`);
       const ended = (why) => { if (watching.get(m.dev_id) === stop) { watching.delete(m.dev_id); fail(why || "The camera stream ended."); } };
       // A slow tab drops pictures rather than queueing them: JPEGs one by one, video up to its next IDR picture (the
@@ -244,14 +245,14 @@ export function startTabLink({ port = 8770, host = "0.0.0.0", pool, shelf, camer
         tab.sendBinary(b);
       };
       let skipping = true;
-      const stop = m.video === "h264"
-        ? cameras.watch({ serial: m.dev_id, ip: l.ip, code: l.code }, (p) => {
+      const stop = (!isChamber && m.video === "h264")
+        ? cameras.watch({ serial: m.dev_id, ip: l.ip, code: l.code, model }, (p) => {
           if (!room(p.data, 1e6)) { skipping = true; if (tab.cameraAcks) return; }
           if (skipping && !p.key) return;
           skipping = false;
           out(p.data);
         }, ended, "video")
-        : cameras.watch({ serial: m.dev_id, ip: l.ip, code: l.code },
+        : cameras.watch({ serial: m.dev_id, ip: l.ip, code: l.code, model },
           (jpeg) => { if (room(jpeg, 2e6)) out(jpeg); }, ended, "jpeg");
       watching.set(m.dev_id, stop);
     }

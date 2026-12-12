@@ -340,9 +340,74 @@ export function modelCodeOf(info) {
   return null;
 }
 
-// ── The camera: X1 and H2 printers stream on RTSPS port 322 (user bblp, the access code) ──
+// ── The camera: X1 and H2 printers stream on RTSPS port 322 (user bblp, the access code);
+//    P1 and A1 printers stream raw JPEGs on TLS port 6000 (80-byte auth packet + 16-byte frame header) ──
 /** Whether a printer model streams its camera on RTSPS (X1 Carbon BL-P001, X1 BL-P002, X1E C13, H2 series O1*); P1/A1 do not. */
 export const rtspsCamera = (model) => /^(BL-P00[12]|C13|O1)/.test(String(model || ""));
+/** Whether a printer model streams chamber JPEGs over TLS port 6000 (P1P C11, P1S C12, A1 mini N1, A1 N2S). */
+export const chamberCamera = (model) => /^(C1[12]|N1|N2S)$/i.test(String(model || ""));
+
+/**
+ * Stream JPEG frames from a P1/A1 printer's chamber camera over TLS port 6000 (no ffmpeg needed).
+ * Wire format: 80-byte auth payload (<u32 0x40, u32 0x3000, 8 zero bytes, 32-byte "bblp", 32-byte access code>),
+ * then repeated [16-byte header with u32LE payload_size at offset 0][payload_size bytes of JPEG].
+ * Returns stop().
+ */
+export function chamberCameraStream({ host, port = 6000, code, onFrame, onEnd = () => {}, stallMs = 20000 }) {
+  let closed = false;
+  let buf = Buffer.alloc(0);
+  let timer = null;
+  const sock = tls.connect({ host, port, ...TLS });
+
+  const finish = (why) => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    sock.destroy();
+    onEnd(why || null);
+  };
+  const bump = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => finish("No camera frame arrived in time."), stallMs);
+    timer.unref?.();
+  };
+  bump();
+
+  sock.on("secureConnect", () => {
+    const auth = Buffer.alloc(80);
+    auth.writeUInt32LE(0x40, 0);
+    auth.writeUInt32LE(0x3000, 4);
+    Buffer.from("bblp", "utf8").copy(auth, 16, 0, 32);
+    Buffer.from(String(code || ""), "utf8").copy(auth, 48, 0, 32);
+    sock.write(auth);
+  });
+
+  sock.on("data", (chunk) => {
+    if (closed) return;
+    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+    while (buf.length >= 16) {
+      const size = buf.readUInt32LE(0);
+      if (size === 0 || size > 10_000_000) return finish(`Invalid camera frame size (${size}).`);
+      if (buf.length < 16 + size) break;
+      const frame = Buffer.from(buf.subarray(16, 16 + size));
+      buf = buf.subarray(16 + size);
+      if (frame.length >= 2 && frame[0] === 0xff && frame[1] === 0xd8) {
+        bump();
+        onFrame(frame);
+      }
+    }
+  });
+
+  sock.on("error", (err) => finish(`Camera connection failed (${err.code || err.message}).`));
+  sock.on("close", () => finish(null));
+
+  return () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    sock.destroy();
+  };
+}
 
 /**
  * One ffmpeg, watched. A printer allows one live view at a time, so ffmpeg must never outlive its watchers: a stream
