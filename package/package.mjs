@@ -116,9 +116,12 @@ async function main() {
   // printer list stays empty). The program's script is pointed one folder up for both the worker and its scope.
   let sw = fs.realpathSync(path.join(src, 'wxwebview-sw.js'));
   const REGISTER = 'navigator.serviceWorker.register("wxwebview-sw.js",{scope:"./"})';
+  const LEGACY_GL_ABORT = /\(\)=>abort\("Legacy GL function \([^"]+\) called\.[^"]+"\)/g;
   const upOne = js => {
     if (js.split(REGISTER).length !== 2) throw new Error(PROGRAM + '.js: no single ' + REGISTER);
-    return js.replace(REGISTER, 'navigator.serviceWorker.register("../wxwebview-sw.js",{scope:"../"})');
+    return js
+      .replace(REGISTER, 'navigator.serviceWorker.register("../wxwebview-sw.js",{scope:"../"})')
+      .replace(LEGACY_GL_ABORT, '()=>{}');
   };
   let inject2 = '', fileList = null;
   if (a.start) {
