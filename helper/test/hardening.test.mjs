@@ -189,10 +189,137 @@ test("self-hosted homeSync handles list, upload, commit, get, conflict, remove, 
     assert.equal(rem.ok, true);
     const list2 = await (await post("list", {})).json();
     assert.deepEqual(list2.files, []);
+
+    // Shared folder disabled when sharedDir not configured
+    assert.equal((await post("shared/list", {})).status, 404);
   } finally {
     h.stop();
     configureAllowlist(null, () => {});
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("self-hosted homeSync sharedDir supports list, read, write, mkdir and blocks traversal/symlinks", async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "b3d-homesync-shared-"));
+  const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), "b3d-shared-dir-"));
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "b3d-outside-dir-"));
+  const syncKey = "test-shared-key-7890";
+
+  fs.writeFileSync(path.join(outsideDir, "secret.txt"), "top-secret");
+  fs.writeFileSync(path.join(sharedDir, "part.stl"), Buffer.from("solid box\nendsolid box\n"));
+  fs.writeFileSync(path.join(sharedDir, ".hidden"), "ignore-me");
+  fs.symlinkSync(path.join(outsideDir, "secret.txt"), path.join(sharedDir, "escape.txt"));
+  fs.symlinkSync(outsideDir, path.join(sharedDir, "escape-dir"));
+
+  const h = startHelper({
+    tabHost: "127.0.0.1",
+    tabPort: 0,
+    origins: ["https://slicer.example.com"],
+    originsOnly: true,
+    allow: ["198.51.100.10"],
+    search: false,
+    tunnel: false,
+    cloud: false,
+    homeSync: { dir: homeDir, key: syncKey, sharedDir, sharedLabel: "Test prints" },
+  }, { discover: false, loop: false, say: () => {} });
+
+  try {
+    const port = await h.tabPort;
+    const base = `http://127.0.0.1:${port}/home-sync`;
+    const post = (op, body, headers = {}) => fetch(`${base}/${op}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-slicer-key": syncKey, Origin: "https://slicer.example.com", ...headers },
+      body: JSON.stringify(body),
+    });
+
+    // Auth + Origin enforced
+    assert.equal((await post("shared/list", {}, { "x-slicer-key": "wrong" })).status, 401);
+    assert.equal((await post("shared/list", {}, { Origin: "https://evil.example" })).status, 403);
+
+    // List hides dotfiles and escaping symlinks
+    const list1 = await (await post("shared/list", {})).json();
+    assert.equal(list1.ok, true);
+    assert.equal(list1.label, "Test prints");
+    assert.deepEqual(list1.entries.map((e) => e.name), ["part.stl"]);
+
+    // Read existing file
+    const read1 = await post("shared/read", { path: "part.stl" });
+    assert.equal(read1.status, 200);
+    assert.equal(await read1.text(), "solid box\nendsolid box\n");
+
+    // Traversal and symlink escape rejected on read, list, mkdir, write
+    assert.equal((await post("shared/read", { path: "../secret.txt" })).status, 400);
+    assert.equal((await post("shared/read", { path: ".hidden" })).status, 400);
+    assert.equal((await post("shared/read", { path: "escape.txt" })).status, 403);
+    assert.equal((await post("shared/list", { path: "escape-dir" })).status, 403);
+    assert.equal((await post("shared/mkdir", { path: "escape-dir/sub" })).status, 403);
+
+    // Mkdir + binary write + overwrite check + read back
+    const mk = await (await post("shared/mkdir", { path: "models/v2" })).json();
+    assert.equal(mk.ok, true);
+
+    const payload = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02, 0x03]);
+    const wr1 = await fetch(`${base}/shared/write`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "x-slicer-key": syncKey,
+        Origin: "https://slicer.example.com",
+        "x-shared-path": encodeURIComponent("models/v2/bracket.3mf"),
+      },
+      body: payload,
+    });
+    assert.equal(wr1.status, 200);
+    assert.equal((await wr1.json()).bytes, payload.length);
+
+    // Refuses overwrite when x-shared-overwrite=0
+    const wrNoOv = await fetch(`${base}/shared/write`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "x-slicer-key": syncKey,
+        Origin: "https://slicer.example.com",
+        "x-shared-path": encodeURIComponent("models/v2/bracket.3mf"),
+        "x-shared-overwrite": "0",
+      },
+      body: payload,
+    });
+    assert.equal(wrNoOv.status, 409);
+
+    // Refuses writing through symlink or escaping path
+    const wrSym = await fetch(`${base}/shared/write`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "x-slicer-key": syncKey,
+        Origin: "https://slicer.example.com",
+        "x-shared-path": encodeURIComponent("escape.txt"),
+      },
+      body: payload,
+    });
+    assert.equal(wrSym.status, 403);
+
+    const wrEsc = await fetch(`${base}/shared/write`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "x-slicer-key": syncKey,
+        Origin: "https://slicer.example.com",
+        "x-shared-path": encodeURIComponent("escape-dir/pwn.3mf"),
+      },
+      body: payload,
+    });
+    assert.equal(wrEsc.status, 403);
+
+    const read2 = await post("shared/read", { path: "models/v2/bracket.3mf" });
+    assert.equal(read2.status, 200);
+    assert.deepEqual(Buffer.from(await read2.arrayBuffer()), payload);
+  } finally {
+    h.stop();
+    configureAllowlist(null, () => {});
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(sharedDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });
 

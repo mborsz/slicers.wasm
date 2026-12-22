@@ -11,6 +11,7 @@ const SHA_RE = /^[0-9a-f]{64}$/;
 const MAX_JSON_BYTES = 1 * 1024 * 1024;
 const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+const DEFAULT_SHARED_MAX_FILE_BYTES = 100 * 1024 * 1024;
 const BLOB_TTL_SEC = 600;
 
 function safeEqual(a, b) {
@@ -23,6 +24,13 @@ function validRelPath(p) {
   if (typeof p !== "string" || !p || p.length > 512) return false;
   if (p.startsWith("/") || p.includes("\\") || p.includes("\0")) return false;
   return p.split("/").every((seg) => seg && seg !== "." && seg !== "..");
+}
+
+function validSharedRelPath(p, { allowEmpty = false } = {}) {
+  if (typeof p !== "string" || p.length > 512) return false;
+  if (!p) return allowEmpty;
+  if (p.startsWith("/") || p.endsWith("/") || p.includes("\\") || p.includes("\0")) return false;
+  return p.split("/").every((seg) => seg && seg !== "." && seg !== ".." && !seg.startsWith("."));
 }
 
 function readBody(req, limit) {
@@ -55,7 +63,8 @@ function json(res, status, obj) {
 /**
  * Create a self-hosted home-folder-sync handler.
  * @param {{dir: string, key: string, publicUrl: string, prefix?: string, owner?: string,
- *   maxFileBytes?: number, maxTotalBytes?: number, allowsOrigin?: (o: string) => boolean, say?: (s: string) => void}} opts
+ *   maxFileBytes?: number, maxTotalBytes?: number, sharedDir?: string, sharedLabel?: string,
+ *   sharedMaxFileBytes?: number, allowsOrigin?: (o: string) => boolean, say?: (s: string) => void}} opts
  */
 export function createHomeSync(opts) {
   const dir = path.resolve(opts.dir);
@@ -66,8 +75,51 @@ export function createHomeSync(opts) {
   const owner = String(opts.owner || "self-hosted");
   const maxFileBytes = Number(opts.maxFileBytes) || DEFAULT_MAX_FILE_BYTES;
   const maxTotalBytes = Number(opts.maxTotalBytes) || DEFAULT_MAX_TOTAL_BYTES;
+  const sharedMaxFileBytes = Number(opts.sharedMaxFileBytes) || Math.max(maxFileBytes, DEFAULT_SHARED_MAX_FILE_BYTES);
+  const sharedLabel = String(opts.sharedLabel || "Shared folder").trim() || "Shared folder";
+  let sharedRoot = null;
+  if (opts.sharedDir) {
+    const resolved = path.resolve(opts.sharedDir);
+    fs.mkdirSync(resolved, { recursive: true });
+    sharedRoot = fs.realpathSync(resolved);
+  }
   const allowsOrigin = typeof opts.allowsOrigin === "function" ? opts.allowsOrigin : () => true;
   const say = opts.say || console.log;
+
+  function insideShared(p) {
+    return !!sharedRoot && (p === sharedRoot || p.startsWith(sharedRoot + path.sep));
+  }
+
+  function resolveSharedExisting(rel) {
+    if (!sharedRoot) return { error: "Shared folder not configured.", status: 404 };
+    if (!validSharedRelPath(rel, { allowEmpty: true })) return { error: "Invalid shared path.", status: 400 };
+    const candidate = rel ? path.resolve(sharedRoot, rel) : sharedRoot;
+    if (!insideShared(candidate)) return { error: "Path escapes shared folder.", status: 400 };
+    if (!fs.existsSync(candidate)) return { error: "Not found.", status: 404 };
+    let real;
+    try { real = fs.realpathSync(candidate); } catch { return { error: "Not found.", status: 404 }; }
+    if (!insideShared(real)) return { error: "Path escapes shared folder.", status: 403 };
+    return { full: real, rel };
+  }
+
+  function resolveSharedWritable(rel) {
+    if (!sharedRoot) return { error: "Shared folder not configured.", status: 404 };
+    if (!validSharedRelPath(rel, { allowEmpty: false })) return { error: "Invalid shared path.", status: 400 };
+    const candidate = path.resolve(sharedRoot, rel);
+    if (!insideShared(candidate) || candidate === sharedRoot) return { error: "Path escapes shared folder.", status: 400 };
+    // Verify nearest existing ancestor does not symlink outside sharedRoot
+    let cur = path.dirname(candidate);
+    while (!fs.existsSync(cur) && cur !== sharedRoot && cur !== path.dirname(cur)) cur = path.dirname(cur);
+    let realAnc;
+    try { realAnc = fs.realpathSync(cur); } catch { return { error: "Parent directory invalid.", status: 400 }; }
+    if (!insideShared(realAnc)) return { error: "Path escapes shared folder.", status: 403 };
+    if (fs.existsSync(candidate)) {
+      const lst = fs.lstatSync(candidate);
+      if (lst.isSymbolicLink()) return { error: "Refusing to write through symbolic link.", status: 403 };
+      if (lst.isDirectory()) return { error: "Target path is a directory.", status: 409 };
+    }
+    return { full: candidate, rel };
+  }
 
   const blobsDir = path.join(dir, "blobs");
   const statePath = path.join(dir, "state.json");
@@ -225,12 +277,128 @@ export function createHomeSync(opts) {
       return true;
     }
 
+    // Binary write to optional shared folder: POST /home-sync/shared/write (header x-shared-path)
+    if (sub === "shared/write") {
+      if (!sharedRoot) { json(res, 404, { ok: false, error: "Shared folder not configured." }); return true; }
+      let rawRel = req.headers["x-shared-path"];
+      if (typeof rawRel === "string") {
+        try { rawRel = decodeURIComponent(rawRel); } catch { json(res, 400, { ok: false, error: "Invalid path encoding." }); return true; }
+      } else {
+        rawRel = u.searchParams.get("path") || "";
+      }
+      const target = resolveSharedWritable(rawRel);
+      if (target.error) { json(res, target.status, { ok: false, error: target.error }); return true; }
+      const overwrite = req.headers["x-shared-overwrite"] !== "0";
+      if (!overwrite && fs.existsSync(target.full)) {
+        json(res, 409, { ok: false, code: "exists", error: "File already exists." });
+        return true;
+      }
+      let data;
+      try {
+        data = await readBody(req, sharedMaxFileBytes);
+      } catch (err) {
+        json(res, err.status || 400, { ok: false, error: err.message });
+        return true;
+      }
+      const parent = path.dirname(target.full);
+      fs.mkdirSync(parent, { recursive: true });
+      const realParent = fs.realpathSync(parent);
+      if (!insideShared(realParent)) { json(res, 403, { ok: false, error: "Path escapes shared folder." }); return true; }
+      const finalPath = path.join(realParent, path.basename(target.full));
+      const tmp = path.join(realParent, `.b3d-write-${process.pid}-${crypto.randomBytes(6).toString("hex")}.tmp`);
+      try {
+        fs.writeFileSync(tmp, data, { mode: 0o664 });
+        try { fs.chmodSync(tmp, 0o664); } catch { /* ignore */ }
+        fs.renameSync(tmp, finalPath);
+      } catch (err) {
+        try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+        json(res, 500, { ok: false, error: `Could not save file: ${err.message}` });
+        return true;
+      }
+      const st = fs.statSync(finalPath);
+      json(res, 200, { ok: true, path: target.rel, bytes: st.size, mtime: Math.round(st.mtimeMs) });
+      return true;
+    }
+
     let body;
     try {
       const raw = await readBody(req, MAX_JSON_BYTES);
       body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
     } catch (err) {
       json(res, err.status || 400, { ok: false, error: "Invalid JSON body." });
+      return true;
+    }
+
+    if (sub === "shared/list") {
+      if (!sharedRoot) { json(res, 404, { ok: false, error: "Shared folder not configured." }); return true; }
+      const rel = typeof body.path === "string" ? body.path.replace(/^\/+|\/+$/g, "") : "";
+      const dirRes = resolveSharedExisting(rel);
+      if (dirRes.error) { json(res, dirRes.status, { ok: false, error: dirRes.error }); return true; }
+      let stDir;
+      try { stDir = fs.statSync(dirRes.full); } catch { json(res, 404, { ok: false, error: "Not found." }); return true; }
+      if (!stDir.isDirectory()) { json(res, 400, { ok: false, error: "Path is not a directory." }); return true; }
+      const entries = [];
+      for (const name of fs.readdirSync(dirRes.full)) {
+        if (!name || name.startsWith(".")) continue;
+        const full = path.join(dirRes.full, name);
+        let real, st;
+        try {
+          real = fs.realpathSync(full);
+          if (!insideShared(real)) continue;
+          st = fs.statSync(real);
+        } catch { continue; }
+        if (!st.isDirectory() && !st.isFile()) continue;
+        entries.push({
+          name,
+          path: rel ? `${rel}/${name}` : name,
+          isDir: st.isDirectory(),
+          size: st.isDirectory() ? 0 : st.size,
+          mtime: Math.round(st.mtimeMs),
+        });
+      }
+      entries.sort((a, b) => {
+        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+        if (a.isDir) return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+        return (b.mtime - a.mtime) || a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      });
+      json(res, 200, { ok: true, label: sharedLabel, path: rel, entries });
+      return true;
+    }
+
+    if (sub === "shared/read") {
+      if (!sharedRoot) { json(res, 404, { ok: false, error: "Shared folder not configured." }); return true; }
+      const rel = typeof body.path === "string" ? body.path : "";
+      if (!rel) { json(res, 400, { ok: false, error: "Missing path." }); return true; }
+      const fileRes = resolveSharedExisting(rel);
+      if (fileRes.error) { json(res, fileRes.status, { ok: false, error: fileRes.error }); return true; }
+      let st;
+      try { st = fs.statSync(fileRes.full); } catch { json(res, 404, { ok: false, error: "Not found." }); return true; }
+      if (!st.isFile()) { json(res, 400, { ok: false, error: "Not a file." }); return true; }
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Cache-Control": "no-store",
+        "Content-Length": st.size,
+        "X-Shared-Mtime": String(Math.round(st.mtimeMs)),
+      });
+      fs.createReadStream(fileRes.full).pipe(res);
+      return true;
+    }
+
+    if (sub === "shared/mkdir") {
+      if (!sharedRoot) { json(res, 404, { ok: false, error: "Shared folder not configured." }); return true; }
+      const rel = typeof body.path === "string" ? body.path.replace(/^\/+|\/+$/g, "") : "";
+      if (!validSharedRelPath(rel, { allowEmpty: false })) { json(res, 400, { ok: false, error: "Invalid folder path." }); return true; }
+      const candidate = path.resolve(sharedRoot, rel);
+      if (!insideShared(candidate) || candidate === sharedRoot) { json(res, 400, { ok: false, error: "Path escapes shared folder." }); return true; }
+      let cur = candidate;
+      while (!fs.existsSync(cur) && cur !== sharedRoot && cur !== path.dirname(cur)) cur = path.dirname(cur);
+      let realAnc;
+      try { realAnc = fs.realpathSync(cur); } catch { json(res, 400, { ok: false, error: "Parent directory invalid." }); return true; }
+      if (!insideShared(realAnc)) { json(res, 403, { ok: false, error: "Path escapes shared folder." }); return true; }
+      fs.mkdirSync(candidate, { recursive: true });
+      const realMade = fs.realpathSync(candidate);
+      if (!insideShared(realMade)) { json(res, 403, { ok: false, error: "Path escapes shared folder." }); return true; }
+      json(res, 200, { ok: true, path: rel });
       return true;
     }
 
@@ -309,13 +477,13 @@ export function createHomeSync(opts) {
 
     // Benign stubs for optional Boolean3d project/library endpoints so linked tabs stay quiet
     if (sub === "projects") { json(res, 200, { ok: true, projects: [] }); return true; }
-    if (sub === "disk") { json(res, 200, { ok: true, used: totalBlobBytes(), limit: maxTotalBytes }); return true; }
+    if (sub === "disk") { json(res, 200, { ok: true, used: totalBlobBytes(), limit: maxTotalBytes, folders: [], parts: [] }); return true; }
 
     say(`home-sync: unknown op "${sub}"`);
     json(res, 404, { ok: false, error: "Unknown op." });
     return true;
   }
 
-  say(`home-sync active at ${prefix} (${Object.values(state.apps).reduce((n, a) => n + Object.keys(a).length, 0)} file(s))`);
+  say(`home-sync active at ${prefix} (${Object.values(state.apps).reduce((n, a) => n + Object.keys(a).length, 0)} file(s))${sharedRoot ? `, shared folder "${sharedLabel}" enabled` : ""}`);
   return { handle, seedFile, state: () => state };
 }
